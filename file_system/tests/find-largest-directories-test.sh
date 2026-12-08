@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+TEST_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SCRIPT="$TEST_DIR/../find-largest-directories.sh"
+ORIGINAL_PATH=$PATH
+FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/find-largest-directories-test.XXXXXXXXXXXX")
+REPORT_TMP="$FIXTURE/reports"
+ROOT_A="$FIXTURE/root one"
+ROOT_B="$FIXTURE/root-two"
+STUBS="$FIXTURE/stubs"
+FAILING_STUBS="$FIXTURE/failing-stubs"
+DU_LOG="$FIXTURE/du-arguments.txt"
+VISIBLE_DIR="$FIXTURE/visible directory"
+mkdir -p "$REPORT_TMP" "$ROOT_A" "$ROOT_B" "$FIXTURE/-dash" \
+    "$STUBS" "$FAILING_STUBS" "$VISIBLE_DIR"
+export DU_LOG VISIBLE_DIR
+trap 'chmod -R u+rwx "$FIXTURE" 2>/dev/null || true; rm -rf "$FIXTURE"' EXIT
+
+ASSERTIONS=0
+STATUS=0
+RUN_PATH=$ORIGINAL_PATH
+STDOUT_FILE="$FIXTURE/stdout.txt"
+STDERR_FILE="$FIXTURE/stderr.txt"
+REPORT=
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    exit 1
+}
+
+pass() {
+    ASSERTIONS=$((ASSERTIONS + 1))
+}
+
+assert_equal() {
+    if [[ $1 != "$2" ]]; then
+        printf 'Expected:\n%s\nActual:\n%s\n' "$2" "$1" >&2
+        if [[ -f $STDERR_FILE ]]; then
+            cat "$STDERR_FILE" >&2
+        fi
+        fail "$3"
+    fi
+    pass
+}
+
+assert_contains() {
+    case "$1" in
+        *"$2"*) pass ;;
+        *) fail "$3 (missing '$2')" ;;
+    esac
+}
+
+assert_not_contains() {
+    case "$1" in
+        *"$2"*) fail "$3 (unexpected '$2')" ;;
+        *) pass ;;
+    esac
+}
+
+make_file() {
+    dd if=/dev/zero of="$2" bs=1024 count="$1" 2>/dev/null
+}
+
+run_script() {
+    set +e
+    (
+        cd "$FIXTURE"
+        TMPDIR="$REPORT_TMP" PATH="$RUN_PATH" "$SCRIPT" "$@"
+    ) >"$STDOUT_FILE" 2>"$STDERR_FILE"
+    STATUS=$?
+    set -e
+    STDOUT=$(cat "$STDOUT_FILE")
+    STDERR=$(cat "$STDERR_FILE")
+    REPORT=
+    if [[ -s $STDOUT_FILE ]]; then
+        IFS= read -r REPORT <"$STDOUT_FILE"
+    fi
+}
+
+read_report() {
+    [[ -n $REPORT && -f $REPORT ]] || fail 'report path was not printed'
+    REPORT_TEXT=$(cat "$REPORT")
+    pass
+}
+
+assert_usage_error() {
+    run_script "$@"
+    assert_equal "$STATUS" 2 "expected usage failure for: $*"
+    assert_contains "$STDERR" 'Error:' 'usage error should be explained'
+}
+
+mkdir -p "$ROOT_A/alpha" "$ROOT_A/.hidden" "$ROOT_A/nested/deeper" \
+    "$ROOT_A/image album/nested album" "$ROOT_B/beta" "$FIXTURE/-dash/child"
+make_file 40 "$ROOT_A/alpha/large * file"
+make_file 30 "$ROOT_A/nested/deeper/depth-file"
+make_file 500 "$ROOT_A/top-level-file"
+make_file 60 "$ROOT_B/beta/file"
+make_file 20 "$FIXTURE/-dash/child/file"
+for INDEX in 1 2 3 4 5 6 7 8 9 10; do
+    make_file 2 "$ROOT_A/.hidden/small-$INDEX"
+done
+make_file 1 "$ROOT_A/image album/a.JPG"
+make_file 1 "$ROOT_A/image album/b.jpg"
+make_file 1 "$ROOT_A/image album/c.png"
+make_file 1 "$ROOT_A/image album/nested album/ignored.jpg"
+
+run_script --help
+assert_equal "$STATUS" 0 '--help should succeed'
+assert_contains "$STDOUT" 'Usage:' '--help should print usage'
+assert_contains "$STDOUT" 'default: 100' '--help should document default limit'
+
+run_script --depth=1 --limit 20 --one-file-system "$ROOT_A" "$ROOT_B" "$ROOT_A"
+assert_equal "$STATUS" 0 'directory scan should succeed'
+read_report
+case ${REPORT##*/} in
+    list_of_large_directories__*.txt) pass ;;
+    *) fail 'unexpected report filename' ;;
+esac
+assert_contains "$REPORT_TEXT" 'Status: complete' 'scan should be complete'
+assert_contains "$REPORT_TEXT" '.hidden' 'hidden directories should be included'
+assert_contains "$REPORT_TEXT" "$ROOT_A/alpha" 'directory paths should be preserved'
+assert_not_contains "$REPORT_TEXT" 'top-level-file' 'ordinary files should not be rows'
+assert_contains "$REPORT_TEXT" 'beta' 'multiple roots should be included'
+assert_not_contains "$REPORT_TEXT" 'nested/deeper' 'depth 1 should exclude deeper directories'
+ROOT_A_ROWS=$(awk -F '\t' -v path="$ROOT_A" '$3 == path {count++} END {print count+0}' "$REPORT")
+assert_equal "$ROOT_A_ROWS" 1 'duplicate roots should be deduplicated'
+FIRST_PATH=$(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3; exit}' "$REPORT")
+assert_equal "$FIRST_PATH" "$ROOT_A" 'largest root should sort first by disk usage'
+assert_contains "$REPORT_TEXT" 'KiB' 'human-readable disk usage should be present'
+
+run_script --depth=2 "$ROOT_A"
+assert_equal "$STATUS" 0 'depth 2 scan should succeed'
+read_report
+assert_contains "$REPORT_TEXT" 'nested/deeper' 'depth 2 should include deeper directories'
+
+run_script --depth=0 "$ROOT_A"
+assert_equal "$STATUS" 0 'depth 0 scan should succeed'
+read_report
+assert_contains "$REPORT_TEXT" "$ROOT_A" 'depth 0 should include the root'
+assert_not_contains "$REPORT_TEXT" 'alpha' 'depth 0 should exclude children'
+
+run_script --limit=1 "$ROOT_A" "$ROOT_B"
+assert_equal "$STATUS" 0 'limited scan should succeed'
+read_report
+ROWS=$(awk -F '\t' '$1 ~ /^[0-9]+$/ {count++} END {print count+0}' "$REPORT")
+assert_equal "$ROWS" 1 'limit should retain one directory row'
+assert_contains "$REPORT_TEXT" "$ROOT_A" 'limit should retain the largest directory'
+
+run_script "$ROOT_A" "$ROOT_A/nested"
+assert_equal "$STATUS" 0 'nested roots should be scanned separately'
+read_report
+NESTED_ROWS=$(awk -F '\t' -v path="$ROOT_A/nested" '$3 == path {count++} END {print count+0}' "$REPORT")
+assert_equal "$NESTED_ROWS" 2 'nested root should appear as child and independent root'
+
+run_script -- -dash
+assert_equal "$STATUS" 0 'leading-dash root should work after --'
+read_report
+assert_contains "$REPORT_TEXT" './-dash' 'leading-dash root should be normalized'
+
+run_script --search-images --threshold 2 --extensions=jpg,png "$ROOT_A"
+assert_equal "$STATUS" 0 'image scan should succeed'
+read_report
+assert_contains "$REPORT_TEXT" 'Directories with at least 2 image files:' 'image threshold wording should be correct'
+assert_contains "$REPORT_TEXT" 'image album' 'image directory should be reported'
+assert_contains "$REPORT_TEXT" '3 image files' 'case-insensitive immediate images should be counted'
+assert_not_contains "$REPORT_TEXT" 'ignored.jpg' 'nested images should not affect immediate count'
+
+cat >"$STUBS/du" <<'EOF'
+#!/usr/bin/env bash
+printf '<%s>\n' "$@" >"${DU_LOG:?}"
+exit 0
+EOF
+chmod +x "$STUBS/du"
+RUN_PATH="$STUBS:$ORIGINAL_PATH"
+run_script
+assert_equal "$STATUS" 0 'stubbed default scan should succeed'
+DU_ARGUMENTS=$(cat "$DU_LOG")
+assert_contains "$DU_ARGUMENTS" '<-k>' 'default du should use KiB records'
+assert_contains "$DU_ARGUMENTS" '<-d>' 'default du should set depth'
+assert_contains "$DU_ARGUMENTS" '<1>' 'default depth should be 1'
+assert_contains "$DU_ARGUMENTS" '<.>' 'default root should be current directory'
+assert_not_contains "$DU_ARGUMENTS" '<-x>' 'default scan should cross filesystems'
+read_report
+assert_contains "$REPORT_TEXT" 'Result limit: 100' 'default limit should be 100'
+
+run_script --one-file-system .
+assert_equal "$STATUS" 0 'stubbed filesystem scan should succeed'
+DU_ARGUMENTS=$(cat "$DU_LOG")
+assert_contains "$DU_ARGUMENTS" '<-x>' 'filesystem option should reach du'
+RUN_PATH=$ORIGINAL_PATH
+
+cat >"$FAILING_STUBS/du" <<'EOF'
+#!/usr/bin/env bash
+printf '8\t%s\n' "${VISIBLE_DIR:?}"
+printf 'du: protected path: Permission denied\n' >&2
+exit 1
+EOF
+chmod +x "$FAILING_STUBS/du"
+RUN_PATH="$FAILING_STUBS:$ORIGINAL_PATH"
+run_script .
+assert_equal "$STATUS" 1 'du failure should return nonzero'
+read_report
+assert_contains "$REPORT_TEXT" 'Status: incomplete' 'partial report should be marked incomplete'
+assert_contains "$REPORT_TEXT" 'visible directory' 'partial report should retain directory rows'
+assert_contains "$STDERR" 'Permission denied' 'du diagnostics should reach stderr'
+if [[ $(uname -s) == Darwin ]]; then
+    assert_contains "$STDERR" 'Full Disk Access' 'macOS failure should mention FDA'
+fi
+RUN_PATH=$ORIGINAL_PATH
+
+assert_usage_error --unknown
+assert_usage_error --depth=
+assert_usage_error --depth=-1
+assert_usage_error --depth=abc
+assert_usage_error --limit=0
+assert_usage_error --limit=
+assert_usage_error --limit ''
+assert_usage_error --limit=abc
+assert_usage_error --threshold=0
+assert_usage_error --threshold=abc
+assert_usage_error --extensions=
+assert_usage_error --extensions=jpg,,png
+assert_usage_error '--extensions=jpg;echo PWNED'
+assert_usage_error does-not-exist
+
+bash -n "$SCRIPT"
+pass
+printf 'PASS: %d checks\n' "$ASSERTIONS"
