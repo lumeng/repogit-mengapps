@@ -12,6 +12,7 @@ ONE_FILE_SYSTEM=false
 THRESHOLD=100
 EXTENSIONS="bmp,gif,ico,jpeg,jpg,png,svg,tif,tiff,webp"
 SEARCH_IMAGES=false
+CHECK_SNAPSHOTS=false
 ROOTS=()
 
 usage() {
@@ -25,6 +26,8 @@ Options:
   --depth=N            Include directories through depth N (default: 1).
   --limit=N            Report at most N directory rows (default: 100).
   --one-file-system    Do not cross filesystem boundaries below each root.
+  --check-snapshots    Run read-only APFS and data-volume diagnostics before
+                        directory traversal (macOS only).
   --search-images      Also count immediate image files in each directory.
   --threshold=N        Report directories with at least N images (default: 100).
   --extensions=LIST    Comma-separated image extensions.
@@ -81,6 +84,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --one-file-system)
             ONE_FILE_SYSTEM=true
+            shift
+            ;;
+        --check-snapshots)
+            CHECK_SNAPSHOTS=true
             shift
             ;;
         --search-images)
@@ -159,6 +166,9 @@ for ROOT in "${ROOTS[@]}"; do
 done
 ROOTS=("${UNIQUE_ROOTS[@]}")
 OS=$(uname -s)
+if [[ $CHECK_SNAPSHOTS == true && $OS != Darwin ]]; then
+    usage_error '--check-snapshots is available only on macOS'
+fi
 
 TMP_BASE=${TMPDIR:-/tmp}
 TMPSUBDIR=$(mktemp -d "${TMP_BASE%/}/$SCRIPT_NAME.XXXXXXXXXXXX")
@@ -170,6 +180,8 @@ SORTED_RECORDS="$TMPSUBDIR/sorted-directory-records.tsv"
 DU_ERRORS="$TMPSUBDIR/du-errors.txt"
 IMAGE_ERRORS="$TMPSUBDIR/image-errors.txt"
 IMAGE_RESULTS="$TMPSUBDIR/image-results.txt"
+SNAPSHOT_REPORT="$TMPSUBDIR/snapshot-diagnostics.txt"
+SNAPSHOT_ERRORS="$TMPSUBDIR/snapshot-errors.txt"
 
 escape_path() {
     local value=$1
@@ -179,6 +191,42 @@ escape_path() {
     value=${value//$'\n'/\\n}
     ESCAPED_PATH=$value
 }
+
+SNAPSHOT_STATUS=0
+run_snapshot_command() {
+    local label=$1
+    local output status
+    shift
+    printf '## %s\n' "$label" >>"$SNAPSHOT_REPORT"
+    printf 'Command:' >>"$SNAPSHOT_REPORT"
+    printf ' %q' "$@" >>"$SNAPSHOT_REPORT"
+    printf '\n' >>"$SNAPSHOT_REPORT"
+    if output=$("$@" 2>&1); then
+        status=0
+    else
+        status=$?
+    fi
+    if [[ -n $output ]]; then
+        printf '%s\n' "$output" >>"$SNAPSHOT_REPORT"
+    fi
+    printf 'Exit status: %s\n\n' "$status" >>"$SNAPSHOT_REPORT"
+    if [[ $status -ne 0 ]]; then
+        SNAPSHOT_STATUS=1
+        printf '%s (exit %s):\n%s\n' "$label" "$status" "$output" \
+            >>"$SNAPSHOT_ERRORS"
+    fi
+}
+
+if [[ $CHECK_SNAPSHOTS == true ]]; then
+    : >"$SNAPSHOT_REPORT"
+    : >"$SNAPSHOT_ERRORS"
+    run_snapshot_command 'Data volume free space' \
+        df -h /System/Volumes/Data
+    run_snapshot_command 'Time Machine local snapshots' \
+        tmutil listlocalsnapshots /
+    run_snapshot_command 'APFS snapshots on the data volume' \
+        diskutil apfs listSnapshots /System/Volumes/Data
+fi
 
 DU_OPTIONS=(-k -d "$DEPTH")
 if [[ $ONE_FILE_SYSTEM == true ]]; then
@@ -233,7 +281,8 @@ fi
 INCOMPLETE=false
 if [[ $DU_STATUS -ne 0 || $WRITER_STATUS -ne 0 ||
       $IMAGE_STATUS -ne 0 || $IMAGE_WRITER_STATUS -ne 0 ||
-      -s $DU_ERRORS || -s $IMAGE_ERRORS ]]; then
+      $SNAPSHOT_STATUS -ne 0 || -s $DU_ERRORS || -s $IMAGE_ERRORS ||
+      -s $SNAPSHOT_ERRORS ]]; then
     INCOMPLETE=true
 fi
 
@@ -275,6 +324,10 @@ format_records() {
     else
         printf 'Status: complete\n'
     fi
+    if [[ $CHECK_SNAPSHOTS == true ]]; then
+        printf '\nSnapshot diagnostics:\n'
+        cat "$SNAPSHOT_REPORT"
+    fi
     printf '\nKiB\tSize\tPath\n'
     if [[ -s $RECORDS ]]; then
         sort -t $'\t' -k1,1nr "$RECORDS" >"$SORTED_RECORDS"
@@ -292,6 +345,9 @@ format_records() {
     fi
     if [[ $INCOMPLETE == true ]]; then
         printf '\nDiagnostics:\n'
+        if [[ -s $SNAPSHOT_ERRORS ]]; then
+            cat "$SNAPSHOT_ERRORS"
+        fi
         if [[ -s $DU_ERRORS ]]; then
             cat "$DU_ERRORS"
         fi
@@ -323,6 +379,9 @@ printf '%s\n' "$OUTPUTFILE"
 cat "$OUTPUTFILE"
 
 if [[ $INCOMPLETE == true ]]; then
+    if [[ -s $SNAPSHOT_ERRORS ]]; then
+        cat "$SNAPSHOT_ERRORS" >&2
+    fi
     if [[ -s $DU_ERRORS ]]; then
         cat "$DU_ERRORS" >&2
     fi

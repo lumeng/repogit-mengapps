@@ -11,11 +11,13 @@ ROOT_A="$FIXTURE/root one"
 ROOT_B="$FIXTURE/root-two"
 STUBS="$FIXTURE/stubs"
 FAILING_STUBS="$FIXTURE/failing-stubs"
+SNAPSHOT_STUBS="$FIXTURE/snapshot-stubs"
 DU_LOG="$FIXTURE/du-arguments.txt"
+COMMAND_LOG="$FIXTURE/snapshot-command-log.txt"
 VISIBLE_DIR="$FIXTURE/visible directory"
 mkdir -p "$REPORT_TMP" "$ROOT_A" "$ROOT_B" "$FIXTURE/-dash" \
-    "$STUBS" "$FAILING_STUBS" "$VISIBLE_DIR"
-export DU_LOG VISIBLE_DIR
+    "$STUBS" "$FAILING_STUBS" "$SNAPSHOT_STUBS" "$VISIBLE_DIR"
+export DU_LOG VISIBLE_DIR COMMAND_LOG
 trap 'chmod -R u+rwx "$FIXTURE" 2>/dev/null || true; rm -rf "$FIXTURE"' EXIT
 
 ASSERTIONS=0
@@ -224,6 +226,88 @@ assert_usage_error --extensions=
 assert_usage_error --extensions=jpg,,png
 assert_usage_error '--extensions=jpg;echo PWNED'
 assert_usage_error does-not-exist
+
+cat >"$SNAPSHOT_STUBS/df" <<'EOF'
+#!/usr/bin/env bash
+printf 'df' >>"${COMMAND_LOG:?}"
+printf ' <%s>' "$@" >>"$COMMAND_LOG"
+printf '\n' >>"$COMMAND_LOG"
+printf 'DF OUTPUT\n'
+EOF
+cat >"$SNAPSHOT_STUBS/tmutil" <<'EOF'
+#!/usr/bin/env bash
+printf 'tmutil' >>"${COMMAND_LOG:?}"
+printf ' <%s>' "$@" >>"$COMMAND_LOG"
+printf '\n' >>"$COMMAND_LOG"
+printf 'TMUTIL OUTPUT\n'
+EOF
+cat >"$SNAPSHOT_STUBS/diskutil" <<'EOF'
+#!/usr/bin/env bash
+printf 'diskutil' >>"${COMMAND_LOG:?}"
+printf ' <%s>' "$@" >>"$COMMAND_LOG"
+printf '\n' >>"$COMMAND_LOG"
+printf 'DISKUTIL OUTPUT\n'
+EOF
+cat >"$SNAPSHOT_STUBS/du" <<'EOF'
+#!/usr/bin/env bash
+printf 'du' >>"${COMMAND_LOG:?}"
+printf ' <%s>' "$@" >>"$COMMAND_LOG"
+printf '\n' >>"$COMMAND_LOG"
+printf '8\t%s\n' "${VISIBLE_DIR:?}"
+EOF
+chmod +x "$SNAPSHOT_STUBS/df" "$SNAPSHOT_STUBS/tmutil" \
+    "$SNAPSHOT_STUBS/diskutil" "$SNAPSHOT_STUBS/du"
+RUN_PATH="$SNAPSHOT_STUBS:$ORIGINAL_PATH"
+: >"$COMMAND_LOG"
+run_script --check-snapshots "$ROOT_A"
+assert_equal "$STATUS" 0 'snapshot diagnostics should succeed'
+read_report
+assert_contains "$REPORT_TEXT" 'Snapshot diagnostics:' 'report should include snapshots'
+assert_contains "$REPORT_TEXT" 'DF OUTPUT' 'df output should be captured'
+assert_contains "$REPORT_TEXT" 'TMUTIL OUTPUT' 'tmutil output should be captured'
+assert_contains "$REPORT_TEXT" 'DISKUTIL OUTPUT' 'diskutil output should be captured'
+assert_contains "$REPORT_TEXT" 'Status: complete' 'successful diagnostics should be complete'
+COMMAND_ORDER=$(awk '{print $1}' "$COMMAND_LOG" | paste -sd, -)
+assert_equal "$COMMAND_ORDER" 'df,tmutil,diskutil,du' 'snapshots should precede du in approved order'
+COMMAND_CONTENT=$(cat "$COMMAND_LOG")
+assert_contains "$COMMAND_CONTENT" 'df <-h> </System/Volumes/Data>' 'df arguments should be exact'
+assert_contains "$COMMAND_CONTENT" 'tmutil <listlocalsnapshots> </>' 'tmutil arguments should be exact'
+assert_contains "$COMMAND_CONTENT" 'diskutil <apfs> <listSnapshots> </System/Volumes/Data>' 'diskutil arguments should be exact'
+
+cat >"$SNAPSHOT_STUBS/tmutil" <<'EOF'
+#!/usr/bin/env bash
+printf 'tmutil' >>"${COMMAND_LOG:?}"
+printf ' <%s>' "$@" >>"$COMMAND_LOG"
+printf '\n' >>"$COMMAND_LOG"
+printf 'TMUTIL FAILED\n' >&2
+exit 1
+EOF
+chmod +x "$SNAPSHOT_STUBS/tmutil"
+: >"$COMMAND_LOG"
+run_script --check-snapshots "$ROOT_A"
+assert_equal "$STATUS" 1 'snapshot failure should return nonzero'
+read_report
+assert_contains "$REPORT_TEXT" 'Status: incomplete' 'snapshot failure should mark report incomplete'
+assert_contains "$REPORT_TEXT" 'DF OUTPUT' 'df should still run after another diagnostic fails'
+assert_contains "$REPORT_TEXT" 'DISKUTIL OUTPUT' 'diskutil should still run after tmutil fails'
+assert_contains "$REPORT_TEXT" 'visible directory' 'du should still run after snapshot failure'
+assert_contains "$STDERR" 'TMUTIL FAILED' 'snapshot failure should reach stderr'
+COMMAND_ORDER=$(awk '{print $1}' "$COMMAND_LOG" | paste -sd, -)
+assert_equal "$COMMAND_ORDER" 'df,tmutil,diskutil,du' 'failure should not skip remaining commands'
+COMMAND_CONTENT=$(cat "$COMMAND_LOG")
+assert_not_contains "$COMMAND_CONTENT" 'thinlocalsnapshots' 'no snapshot thinning should occur'
+assert_not_contains "$COMMAND_CONTENT" 'sudo' 'no automatic sudo should occur'
+
+cat >"$SNAPSHOT_STUBS/uname" <<'EOF'
+#!/usr/bin/env bash
+printf 'Linux\n'
+EOF
+chmod +x "$SNAPSHOT_STUBS/uname"
+: >"$COMMAND_LOG"
+assert_usage_error --check-snapshots
+COMMAND_CONTENT=$(cat "$COMMAND_LOG")
+assert_equal "$COMMAND_CONTENT" '' 'non-macOS rejection should run no snapshot commands'
+RUN_PATH=$ORIGINAL_PATH
 
 bash -n "$SCRIPT"
 pass
