@@ -11,11 +11,22 @@ ROOT_A="$FIXTURE/root one"
 ROOT_B="$FIXTURE/root-two"
 STUBS="$FIXTURE/stubs"
 FAILING_STUBS="$FIXTURE/failing-stubs"
+SPOTLIGHT_STUBS="$FIXTURE/spotlight-stubs"
+FALLBACK_STUBS="$FIXTURE/fallback-stubs"
+RECENCY_ROOT="$FIXTURE/recency-root"
+SPOTLIGHT_ROOT="$FIXTURE/spotlight root"
 FIND_LOG="$FIXTURE/find-arguments.txt"
+MDFIND_LOG="$FIXTURE/mdfind-arguments.txt"
+FALLBACK_LOG="$FIXTURE/fallback-called.txt"
 VISIBLE_FILE="$FIXTURE/visible file"
+OLD_MTIME_FILE="$RECENCY_ROOT/old-mtime"
+SPOTLIGHT_FILE_ONE="$SPOTLIGHT_ROOT/large * file.jpg"
+SPOTLIGHT_FILE_TWO="$SPOTLIGHT_ROOT/added file"
 mkdir -p "$REPORT_TMP" "$ROOT_A" "$ROOT_B" "$FIXTURE/-dash" \
-    "$STUBS" "$FAILING_STUBS"
-export FIND_LOG VISIBLE_FILE
+    "$STUBS" "$FAILING_STUBS" "$SPOTLIGHT_STUBS" "$FALLBACK_STUBS" \
+    "$RECENCY_ROOT" "$SPOTLIGHT_ROOT"
+export FIND_LOG MDFIND_LOG FALLBACK_LOG VISIBLE_FILE SPOTLIGHT_FILE_ONE
+export SPOTLIGHT_FILE_TWO
 trap 'chmod -R u+rwx "$FIXTURE" 2>/dev/null || true; rm -rf "$FIXTURE"' EXIT
 
 ASSERTIONS=0
@@ -203,6 +214,129 @@ assert_usage_error --limit=
 assert_usage_error --limit ''
 assert_usage_error --limit
 assert_usage_error does-not-exist
+
+make_file 160 "$OLD_MTIME_FILE"
+make_file 170 "$RECENCY_ROOT/recent"
+touch -mt 200001010000 "$OLD_MTIME_FILE"
+if [[ $(uname -s) == Darwin ]]; then
+    command -v SetFile >/dev/null || fail 'SetFile is required for the birth-time fixture'
+    SetFile -d "$(date '+%m/%d/%Y %H:%M')" "$OLD_MTIME_FILE"
+fi
+run_script --min-size=100 --days 14 --all-users "$RECENCY_ROOT"
+assert_equal "$STATUS" 0 'recent exhaustive scan should succeed'
+read_report
+assert_contains "$REPORT_TEXT" 'recent' 'recent file should be included'
+if [[ $(uname -s) == Darwin ]]; then
+    assert_contains "$REPORT_TEXT" 'old-mtime' 'recent birth time should match despite old mtime'
+    assert_contains "$REPORT_TEXT" 'birth or modification time within 14 days' 'macOS recency should be disclosed'
+else
+    assert_not_contains "$REPORT_TEXT" 'old-mtime' 'non-Darwin should use mtime only'
+    assert_contains "$STDERR" 'modification time only' 'non-Darwin recency limitation should be disclosed'
+fi
+
+RUN_PATH="$STUBS:$ORIGINAL_PATH"
+run_script --all-users --days=14 .
+assert_equal "$STATUS" 0 'non-Darwin recency command selection should succeed'
+FIND_ARGUMENTS=$(cat "$FIND_LOG")
+assert_contains "$FIND_ARGUMENTS" '<-mtime>' 'non-Darwin should filter by mtime'
+assert_contains "$FIND_ARGUMENTS" '<-14>' 'recency interval should reach find'
+assert_not_contains "$FIND_ARGUMENTS" '<-Btime>' 'non-Darwin should not use BSD birth-time predicate'
+assert_contains "$STDERR" 'modification time only' 'non-Darwin should explain missing birth-time filter'
+
+cat >"$STUBS/uname" <<'EOF'
+#!/usr/bin/env bash
+printf 'Darwin\n'
+EOF
+chmod +x "$STUBS/uname"
+run_script --all-users --days=14 .
+assert_equal "$STATUS" 0 'macOS recency command selection should succeed'
+FIND_ARGUMENTS=$(cat "$FIND_LOG")
+assert_contains "$FIND_ARGUMENTS" '<-Btime>' 'macOS should filter by birth time'
+assert_contains "$FIND_ARGUMENTS" '<-mtime>' 'macOS should also filter by mtime'
+assert_contains "$FIND_ARGUMENTS" '<-o>' 'macOS recency predicates should be ORed'
+assert_usage_error --spotlight
+
+cat >"$STUBS/uname" <<'EOF'
+#!/usr/bin/env bash
+printf 'Linux\n'
+EOF
+chmod +x "$STUBS/uname"
+assert_usage_error --spotlight --days=14
+RUN_PATH=$ORIGINAL_PATH
+
+make_file 200 "$SPOTLIGHT_FILE_ONE"
+make_file 180 "$SPOTLIGHT_FILE_TWO"
+cat >"$SPOTLIGHT_STUBS/mdfind" <<'EOF'
+#!/usr/bin/env bash
+printf '<%s>\n' "$@" >"${MDFIND_LOG:?}"
+printf '%s\0' "${SPOTLIGHT_FILE_ONE:?}" "${SPOTLIGHT_FILE_TWO:?}" \
+    "$SPOTLIGHT_FILE_ONE"
+EOF
+chmod +x "$SPOTLIGHT_STUBS/mdfind"
+RUN_PATH="$SPOTLIGHT_STUBS:$ORIGINAL_PATH"
+run_script --min-size=100 --days=14 --limit=1 --one-file-system \
+    --spotlight "$SPOTLIGHT_ROOT"
+assert_equal "$STATUS" 0 'stubbed Spotlight scan should succeed'
+read_report
+MDFIND_ARGUMENTS=$(cat "$MDFIND_LOG")
+assert_contains "$MDFIND_ARGUMENTS" '<-0>' 'Spotlight should request NUL output'
+assert_contains "$MDFIND_ARGUMENTS" '<-onlyin>' 'Spotlight should scope the root'
+assert_contains "$MDFIND_ARGUMENTS" "kMDItemFSSize > 100" 'Spotlight should query bytes'
+assert_contains "$MDFIND_ARGUMENTS" '$time.today(-14)' 'Spotlight should query date added'
+assert_contains "$REPORT_TEXT" 'Discovery: Spotlight (non-exhaustive)' 'Spotlight report should be labelled'
+assert_contains "$REPORT_TEXT" 'Status: complete' 'Spotlight scan should be complete'
+assert_contains "$STDERR" 'non-exhaustive' 'Spotlight warning should reach stderr'
+ROWS=$(awk -F '\t' '$1 ~ /^[0-9]+$/ {count++} END {print count+0}' "$REPORT")
+assert_equal "$ROWS" 1 'Spotlight should honor the result limit'
+assert_contains "$REPORT_TEXT" 'large * file.jpg' 'Spotlight should retain the largest file'
+
+run_script --min-size=010 --days=14 --spotlight --all-users "$SPOTLIGHT_ROOT"
+assert_equal "$STATUS" 0 'unlimited Spotlight scan should succeed'
+read_report
+MDFIND_ARGUMENTS=$(cat "$MDFIND_LOG")
+assert_contains "$MDFIND_ARGUMENTS" 'kMDItemFSSize > 10' 'zero-padded size should parse as decimal'
+ROWS=$(awk -F '\t' '$1 ~ /^[0-9]+$/ {count++} END {print count+0}' "$REPORT")
+assert_equal "$ROWS" 2 'Spotlight duplicate paths should be deduplicated'
+SIZES=$(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $1}' "$REPORT" | paste -sd, -)
+assert_equal "$SIZES" '200,180' 'Spotlight records should sort by exact bytes'
+run_script --min-size=08 --days=14 --limit=1 --spotlight --all-users "$SPOTLIGHT_ROOT"
+assert_equal "$STATUS" 0 'zero-padded eight should not trigger octal parsing'
+MDFIND_ARGUMENTS=$(cat "$MDFIND_LOG")
+assert_contains "$MDFIND_ARGUMENTS" 'kMDItemFSSize > 8' 'zero-padded eight should remain eight'
+RUN_PATH=$ORIGINAL_PATH
+
+cat >"$FALLBACK_STUBS/mdfind" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\0' "${SPOTLIGHT_FILE_ONE:?}"
+printf 'mdfind: index unavailable\n' >&2
+exit 1
+EOF
+cat >"$FALLBACK_STUBS/find" <<'EOF'
+#!/usr/bin/env bash
+printf 'called\n' >>"${FALLBACK_LOG:?}"
+exit 0
+EOF
+chmod +x "$FALLBACK_STUBS/mdfind" "$FALLBACK_STUBS/find"
+RUN_PATH="$FALLBACK_STUBS:$ORIGINAL_PATH"
+run_script --min-size=100 --days=14 --spotlight --all-users "$SPOTLIGHT_ROOT"
+assert_equal "$STATUS" 1 'Spotlight failure should return nonzero'
+read_report
+assert_contains "$REPORT_TEXT" 'Status: incomplete' 'Spotlight partial report should be incomplete'
+assert_contains "$REPORT_TEXT" 'large * file.jpg' 'Spotlight partial results should be retained'
+assert_contains "$STDERR" 'index unavailable' 'Spotlight error should reach stderr'
+if [[ -e $FALLBACK_LOG ]]; then
+    fail 'Spotlight failure silently fell back to find'
+else
+    pass
+fi
+RUN_PATH=$ORIGINAL_PATH
+
+assert_usage_error --days=
+assert_usage_error --days ''
+assert_usage_error --days=0
+assert_usage_error --days=abc
+assert_usage_error --spotlight --days=14 \
+    --min-size=18446744073709551616 "$SPOTLIGHT_ROOT"
 
 bash -n "$SCRIPT"
 pass
