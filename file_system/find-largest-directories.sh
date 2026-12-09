@@ -259,22 +259,48 @@ if [[ $SEARCH_IMAGES == true ]]; then
             FIND_EXPRESSION+=(-xdev)
         fi
     fi
-    FIND_EXPRESSION+=(-type d)
+    FIND_EXPRESSION+=(-type f \( "${IMAGE_EXPRESSION[@]}" \) -print0)
     set +e
     find "${FIND_OPTIONS[@]}" "${ROOTS[@]}" "${FIND_EXPRESSION[@]}" \
         2>"$IMAGE_ERRORS" |
-    while IFS= read -r DIR; do
-        COUNT=$(find "$DIR" -maxdepth 1 -type f \
-            \( "${IMAGE_EXPRESSION[@]}" \) 2>>"$IMAGE_ERRORS" | wc -l)
-        COUNT=${COUNT//[[:space:]]/}
-        if [[ $COUNT -ge $THRESHOLD ]]; then
-            escape_path "$DIR"
-            printf '%s\t%s image files\n' "$ESCAPED_PATH" "$COUNT"
-        fi
-    done >"$IMAGE_RESULTS"
+    while IFS= read -r -d '' FILE; do
+        escape_path "$FILE"
+        printf '%s\n' "$ESCAPED_PATH"
+    done |
+    sort -u |
+    awk -v threshold="$THRESHOLD" '
+        {
+            directory = $0
+            sub(/\/[^\/]*$/, "", directory)
+            if (directory == $0) {
+                directory = "."
+            }
+            if (directory == "") {
+                directory = "/"
+            }
+            if (directory == previous) {
+                count++
+            } else {
+                if (previous != "" && count >= threshold) {
+                    printf "%s\t%s image files\n", previous, count
+                }
+                previous = directory
+                count = 1
+            }
+        }
+        END {
+            if (previous != "" && count >= threshold) {
+                printf "%s\t%s image files\n", previous, count
+            }
+        }
+    ' >"$IMAGE_RESULTS"
     PIPE_STATUS=("${PIPESTATUS[@]}")
     IMAGE_STATUS=${PIPE_STATUS[0]}
-    IMAGE_WRITER_STATUS=${PIPE_STATUS[1]}
+    IMAGE_WRITER_STATUS=0
+    if [[ ${PIPE_STATUS[1]} -ne 0 || ${PIPE_STATUS[2]} -ne 0 ||
+          ${PIPE_STATUS[3]} -ne 0 ]]; then
+        IMAGE_WRITER_STATUS=1
+    fi
     set -e
 fi
 

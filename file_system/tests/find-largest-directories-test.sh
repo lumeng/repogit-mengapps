@@ -50,7 +50,10 @@ assert_equal() {
 assert_contains() {
     case "$1" in
         *"$2"*) pass ;;
-        *) fail "$3 (missing '$2')" ;;
+        *)
+            printf 'Actual text:\n%s\n' "$1" >&2
+            fail "$3 (missing '$2')"
+            ;;
     esac
 }
 
@@ -168,6 +171,74 @@ assert_contains "$REPORT_TEXT" 'Directories with at least 2 image files:' 'image
 assert_contains "$REPORT_TEXT" 'image album' 'image directory should be reported'
 assert_contains "$REPORT_TEXT" '3 image files' 'case-insensitive immediate images should be counted'
 assert_not_contains "$REPORT_TEXT" 'ignored.jpg' 'nested images should not affect immediate count'
+
+IMAGE_ROOT="$FIXTURE/image-root"
+IMAGE_STUBS="$FIXTURE/image-stubs"
+IMAGE_FIND_LOG="$FIXTURE/image-find-log.txt"
+TAB_IMAGE_DIR="$IMAGE_ROOT/tab"$'\t'"name"
+IMAGE_FILE_ONE="$IMAGE_ROOT/exact/a.jpg"
+IMAGE_FILE_TWO="$IMAGE_ROOT/exact/b.jpg"
+IMAGE_FILE_THREE="$IMAGE_ROOT/odd * dir/a.png"
+mkdir -p "$IMAGE_ROOT/custom/nested" "$IMAGE_ROOT/exact" \
+    "$IMAGE_ROOT/odd * dir" "$IMAGE_ROOT/-leading" "$TAB_IMAGE_DIR" \
+    "$IMAGE_STUBS"
+export IMAGE_FIND_LOG IMAGE_FILE_ONE IMAGE_FILE_TWO IMAGE_FILE_THREE
+make_file 1 "$IMAGE_ROOT/custom/A.WEBP"
+make_file 1 "$IMAGE_ROOT/custom/b.TIF"
+make_file 1 "$IMAGE_ROOT/custom/c.jpg"
+make_file 1 "$IMAGE_ROOT/custom/nested/ignored.webp"
+make_file 1 "$IMAGE_FILE_ONE"
+make_file 1 "$IMAGE_FILE_TWO"
+make_file 1 "$IMAGE_FILE_THREE"
+make_file 1 "$IMAGE_ROOT/-leading/a.jpg"
+make_file 1 "$IMAGE_ROOT/-leading/b.jpg"
+make_file 1 "$TAB_IMAGE_DIR/a.jpg"
+make_file 1 "$TAB_IMAGE_DIR/b.jpg"
+
+run_script --search-images --threshold=2 --extensions=webp,tif "$IMAGE_ROOT"
+assert_equal "$STATUS" 0 'custom extension scan should succeed'
+read_report
+assert_contains "$REPORT_TEXT" 'custom' 'custom extension directory should be reported'
+assert_contains "$REPORT_TEXT" '2 image files' 'case-insensitive custom extensions should count'
+assert_not_contains "$REPORT_TEXT" 'ignored.webp' 'nested custom images should not count'
+
+run_script --search-images --threshold=2 --extensions=jpg,png "$IMAGE_ROOT"
+assert_equal "$STATUS" 0 'unusual-path image scan should succeed'
+read_report
+assert_contains "$REPORT_TEXT" 'exact' 'threshold equality should be included'
+assert_contains "$REPORT_TEXT" 'odd * dir' 'spaces and globs should survive aggregation'
+assert_contains "$REPORT_TEXT" '-leading' 'leading-dash image directory should survive'
+assert_contains "$REPORT_TEXT" 'tab\tname' 'tabs should be escaped in image output'
+
+run_script --search-images --threshold=2 --extensions=jpg,png \
+    "$IMAGE_ROOT" "$IMAGE_ROOT/exact"
+assert_equal "$STATUS" 0 'overlapping image roots should succeed'
+read_report
+EXACT_IMAGE_ROWS=$(awk -F '\t' -v path="$IMAGE_ROOT/exact" '$1 == path && $2 == "2 image files" {count++} END {print count+0}' "$REPORT")
+assert_equal "$EXACT_IMAGE_ROWS" 1 'overlapping roots should not double-count images'
+
+cat >"$IMAGE_STUBS/find" <<'EOF'
+#!/usr/bin/env bash
+printf 'find' >>"${IMAGE_FIND_LOG:?}"
+printf ' <%s>' "$@" >>"$IMAGE_FIND_LOG"
+printf '\n' >>"$IMAGE_FIND_LOG"
+printf '%s\0' "${IMAGE_FILE_ONE:?}" "${IMAGE_FILE_TWO:?}" \
+    "${IMAGE_FILE_THREE:?}"
+EOF
+chmod +x "$IMAGE_STUBS/find"
+RUN_PATH="$IMAGE_STUBS:$ORIGINAL_PATH"
+: >"$IMAGE_FIND_LOG"
+run_script --search-images --threshold=2 --extensions=jpg,png "$IMAGE_ROOT"
+assert_equal "$STATUS" 0 'stubbed image aggregation should succeed'
+read_report
+FIND_CALLS=$(wc -l <"$IMAGE_FIND_LOG")
+FIND_CALLS=${FIND_CALLS//[[:space:]]/}
+assert_equal "$FIND_CALLS" 1 'image counting should invoke find once'
+IMAGE_FIND_ARGUMENTS=$(cat "$IMAGE_FIND_LOG")
+assert_contains "$IMAGE_FIND_ARGUMENTS" '<-print0>' 'image traversal should use NUL output'
+assert_contains "$IMAGE_FIND_ARGUMENTS" '<f>' 'image traversal should select files'
+assert_contains "$REPORT_TEXT" 'exact' 'single-pass aggregation should report matching directory'
+RUN_PATH=$ORIGINAL_PATH
 
 cat >"$STUBS/du" <<'EOF'
 #!/usr/bin/env bash
